@@ -26,11 +26,16 @@ from pymitsubishi import (
     PowerOnOff,
     VerticalWindDirection,
     WindSpeed,
+    ZoneMode,
 )
 
-from .const import DOMAIN
+from .const import (
+    ATW_MAX_FLOW_TEMP,
+    ATW_MIN_FLOW_TEMP,
+    DOMAIN,
+)
 from .coordinator import MitsubishiDataUpdateCoordinator
-from .entity import MitsubishiEntity
+from .entity import MitsubishiAtwEntity, MitsubishiEntity
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -88,6 +93,25 @@ VSWING_HA_TO_MITSUBISHI = {
 VSWING_MITSUBISHI_TO_HA = {v: k for k, v in VSWING_HA_TO_MITSUBISHI.items()}
 
 
+# Air-to-water (Ecodan) zone-mode mapping. Each HA HVAC mode maps to the
+# matching "flow" control mode the unit accepts for a zone.
+ATW_ZONE_MODE_HA_TO_MITSUBISHI = {
+    HVACMode.HEAT: ZoneMode.HEAT_FLOW,
+    HVACMode.COOL: ZoneMode.COOL_FLOW,
+}
+# Reverse map covers both "flow" and "target"/"compensation" variants so a zone
+# in any heating mode reads as HEAT and any cooling mode reads as COOL.
+ATW_ZONE_MODE_MITSUBISHI_TO_HA = {
+    ZoneMode.HEAT_TARGET: HVACMode.HEAT,
+    ZoneMode.HEAT_FLOW: HVACMode.HEAT,
+    ZoneMode.HEAT_COMPENSATION: HVACMode.HEAT,
+    ZoneMode.COOL_TARGET: HVACMode.COOL,
+    ZoneMode.COOL_FLOW: HVACMode.COOL,
+    ZoneMode.COOL_COMPENSATION: HVACMode.COOL,
+    ZoneMode.DRY_UP: HVACMode.COOL,
+}
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
@@ -95,6 +119,17 @@ async def async_setup_entry(
 ) -> None:
     """Set up Mitsubishi climate platform."""
     coordinator = hass.data[DOMAIN][config_entry.entry_id]
+
+    if getattr(coordinator.controller, "is_atw", False):
+        # Air-to-water: one climate entity per heating/cooling zone.
+        entities: list[ClimateEntity] = [
+            MitsubishiAtwZoneClimate(coordinator, config_entry, zone=1)
+        ]
+        if getattr(coordinator.controller, "has_zone2", False):
+            entities.append(MitsubishiAtwZoneClimate(coordinator, config_entry, zone=2))
+        async_add_entities(entities)
+        return
+
     async_add_entities([MitsubishiClimate(coordinator, config_entry)])
 
 
@@ -292,6 +327,170 @@ class MitsubishiClimate(MitsubishiEntity, ClimateEntity):
             attrs["abnormal_state"] = self.coordinator.data.errors.is_abnormal_state
         except AttributeError:
             pass
+
+        return attrs
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Handle updated data from the coordinator."""
+        self.async_write_ha_state()
+
+
+class MitsubishiAtwZoneClimate(MitsubishiAtwEntity, ClimateEntity):
+    """A heating/cooling zone of a Mitsubishi Ecodan (air-to-water) heat pump.
+
+    The "temperature" controlled here is the zone's water *flow* setpoint, not a
+    room target, which is why the temperature range spans flow temperatures.
+    """
+
+    _attr_has_entity_name = True
+    _attr_icon = "mdi:heat-pump"
+    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_target_temperature_step = 0.5
+    _attr_min_temp = ATW_MIN_FLOW_TEMP
+    _attr_max_temp = ATW_MAX_FLOW_TEMP
+    _attr_supported_features = ClimateEntityFeature.TARGET_TEMPERATURE
+
+    def __init__(
+        self,
+        coordinator: MitsubishiDataUpdateCoordinator,
+        config_entry: ConfigEntry,
+        zone: int,
+    ) -> None:
+        """Initialize the zone climate entity."""
+        self._zone = zone
+        super().__init__(coordinator, config_entry, f"zone{zone}_climate")
+        self._attr_name = f"Zone {zone}"
+
+        # COOL is only offered if the unit supports cooling.
+        modes = [HVACMode.HEAT]
+        if getattr(getattr(coordinator.controller, "atw_status", None), "has_cooling", False):
+            modes.append(HVACMode.COOL)
+        self._attr_hvac_modes = modes
+
+    @property
+    def _status(self):
+        """Return the current EcodanStatus, or None when unavailable."""
+        return getattr(self.coordinator.controller, "atw_status", None)
+
+    def _zone_attr(self, suffix: str):
+        """Read a per-zone attribute (e.g. ``room_temperature``) for this zone."""
+        status = self._status
+        if status is None:
+            return None
+        return getattr(status, f"zone{self._zone}_{suffix}", None)
+
+    @property
+    def current_temperature(self) -> float | None:
+        """Return the zone's measured room temperature."""
+        return self._zone_attr("room_temperature")
+
+    @property
+    def target_temperature(self) -> float | None:
+        """Return the zone's water flow setpoint."""
+        return self._zone_attr("flow_setpoint")
+
+    @property
+    def hvac_mode(self) -> HVACMode | None:
+        """Return the zone's mode (heat/cool) derived from its zone mode."""
+        zone_mode = self._zone_attr("mode")
+        if zone_mode is None:
+            return None
+        return ATW_ZONE_MODE_MITSUBISHI_TO_HA.get(zone_mode)
+
+    async def async_set_temperature(self, **kwargs: Any) -> None:
+        """Set the zone's flow setpoint.
+
+        The controller command carries both zones' setpoints, so the other zone's
+        current setpoint is passed through unchanged to leave it untouched.
+        """
+        temperature = kwargs.get(ATTR_TEMPERATURE)
+        if temperature is None:
+            return
+
+        status = self._status
+        z2_current = getattr(status, "zone2_flow_setpoint", None) if status else None
+        z1_current = getattr(status, "zone1_flow_setpoint", None) if status else None
+
+        if self._zone == 1:
+            z1 = float(temperature)
+            z2 = z2_current if z2_current is not None else float(temperature)
+        else:
+            z1 = z1_current if z1_current is not None else float(temperature)
+            z2 = float(temperature)
+
+        await self._execute_command_with_refresh(
+            f"set zone {self._zone} flow setpoint to {temperature}°C",
+            self.coordinator.controller.set_zone_flow_setpoint,
+            z1,
+            z2,
+        )
+
+    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
+        """Set the zone's heating/cooling mode.
+
+        Sends both zones' modes (this zone changed, the other left as-is) so the
+        sibling zone is not disturbed.
+        """
+        target_mode = ATW_ZONE_MODE_HA_TO_MITSUBISHI.get(hvac_mode)
+        if target_mode is None:
+            _LOGGER.warning(
+                "[%s] Unsupported HVAC mode for zone %s: %s",
+                self._config_entry.title,
+                self._zone,
+                hvac_mode,
+            )
+            return
+
+        status = self._status
+        z1_mode = getattr(status, "zone1_mode", None) if status else None
+        z2_mode = getattr(status, "zone2_mode", None) if status else None
+
+        if self._zone == 1:
+            z1 = target_mode
+            z2 = z2_mode if z2_mode is not None else target_mode
+        else:
+            z1 = z1_mode if z1_mode is not None else target_mode
+            z2 = target_mode
+
+        await self._execute_command_with_refresh(
+            f"set zone {self._zone} mode to {hvac_mode}",
+            self.coordinator.controller.set_zone_mode,
+            z1,
+            z2,
+        )
+
+    @property
+    def hvac_action(self) -> HVACAction | None:
+        """Return the zone's current action inferred from operation mode."""
+        status = self._status
+        if status is None:
+            return None
+        if getattr(status, "power_on", None) is False:
+            return HVACAction.OFF
+        mode = self.hvac_mode
+        if mode == HVACMode.HEAT:
+            return HVACAction.HEATING
+        if mode == HVACMode.COOL:
+            return HVACAction.COOLING
+        return None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return zone diagnostics (flow/return temps and operation mode)."""
+        attrs: dict[str, Any] = {}
+        status = self._status
+        if status is None:
+            return attrs
+
+        for key in ("flow_temperature", "return_temperature", "delta_t", "outdoor_temperature"):
+            value = getattr(status, key, None)
+            if value is not None:
+                attrs[key] = value
+
+        operation_mode = getattr(status, "operation_mode", None)
+        if operation_mode is not None:
+            attrs["operation_mode"] = getattr(operation_mode, "name", operation_mode)
 
         return attrs
 
